@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 功能优化
 // @namespace    local-userscripts
-// @version      202611.1
+// @version      202612.1
 // @description  在新标签页打开、旧帖标题颜色区分、首页列表虚拟分页。
 // @match        https://linux.do/*
 // @run-at       document-idle
@@ -23,6 +23,7 @@
     const day = 86_400_000;
     const maxTimerDelay = 2_147_483_647;
     const trimThreshold = 150;
+    const tableRows = ':scope > tbody > ' + rowSelector;
     const ageBands = [
         { days: 3, light: '#fff7f8', dark: '#271f22' },
         { days: 7, light: '#fcebed', dark: '#34252a' },
@@ -31,7 +32,6 @@
         { days: 90, light: '#ebafb8', dark: '#663d49' },
     ];
 
-    const tableClass = 'ld-topic-created-table';
     const cellClass = 'ld-topic-created-cell';
     const replyBadgeClass = 'ld-topic-reply-count';
     const authorClass = 'ld-topic-author';
@@ -47,7 +47,7 @@
     let decoratedTable = null;
     let activeTables = new Set();
     let trimmingInstalled = false;
-    let pendingTrim = null;
+    let pendingAnchor = null;
     let ageTimer = 0;
     let nextAgeCheck = Infinity;
 
@@ -148,7 +148,8 @@
             header.textContent = '创建时间';
             titleHeader.before(header);
         }
-        table.classList.add(tableClass);
+        // Discourse rewrites the table's class list when appending topics.
+        table.dataset.ldHome = '';
     }
 
     function resetAgeCheck() {
@@ -216,7 +217,7 @@
     }
 
     function clearTable(table) {
-        table.classList.remove(tableClass);
+        delete table.dataset.ldHome;
         for (const element of table.querySelectorAll(ownedMarkup)) element.remove();
         for (const row of table.querySelectorAll(rowSelector + '[data-ld-topic-age]')) delete row.dataset.ldTopicAge;
         for (const author of table.querySelectorAll('.' + authorClass)) author.classList.remove(authorClass);
@@ -256,7 +257,7 @@
             decoratedTable = home;
             if (home && !trimmingInstalled) installTrimming();
         }
-        if (home && (!home.classList.contains(tableClass)
+        if (home && (!home.hasAttribute('data-ld-home')
             || !home.querySelector(':scope > thead > tr > th.' + cellClass))) {
             prepareTable(home);
         }
@@ -267,7 +268,7 @@
         }
         for (const table of next) {
             if (activeTables.has(table)) continue;
-            for (const row of table.querySelectorAll(':scope > tbody > ' + rowSelector)) rows.add(row);
+            for (const row of table.querySelectorAll(tableRows)) rows.add(row);
         }
         activeTables = next;
     }
@@ -313,52 +314,56 @@
             }
         }
         for (const row of rows) updateRow(row);
-        alignTrimmedList();
+        // Ember may flush the removal in a separate DOM update. Compensate before paint.
+        if (pendingAnchor) restoreAnchor();
     }
 
-    function listViewportTop() {
-        return Math.max(0, document.querySelector('.d-header-wrap')?.getBoundingClientRect().bottom ?? 0);
-    }
-
-    function trimOldTopics(table, topics) {
-        const top = listViewportTop();
-        const anchor = [...table.querySelectorAll(':scope > tbody > ' + rowSelector)].find(row => {
-            const rect = row.getBoundingClientRect();
-            return rect.bottom > top && rect.top < window.innerHeight;
-        });
-        if (!anchor) return;
-
-        const id = anchor.dataset.topicId;
-        const cut = topics.findIndex(topic => String(topic.id) === id);
-        if (cut <= 0) return;
-        pendingTrim = {
-            table,
-            url: location.href,
-            id,
-            oldFirstId: String(topics[0].id),
-            oldTop: anchor.getBoundingClientRect().top,
-        };
-        // Mutate the site's tracked array so Glimmer unmounts only the removed items.
-        topics.splice(0, cut);
-    }
-
-    function alignTrimmedList() {
-        if (!pendingTrim) return;
-        const { table, url, id, oldFirstId, oldTop } = pendingTrim;
-        if (table !== decoratedTable || location.href !== url) {
-            pendingTrim = null;
+    function restoreAnchor() {
+        const { table, url, id, top } = pendingAnchor;
+        if (document.hidden || table !== decoratedTable || !table.isConnected || location.href !== url) {
+            pendingAnchor = null;
             return;
         }
-        const first = table.querySelector(':scope > tbody > ' + rowSelector);
-        const firstId = first?.dataset.topicId;
-        // Wait for the old rows to leave the DOM, not just for the array update.
-        if (!firstId || firstId === oldFirstId) return;
-        pendingTrim = null;
-        if (firstId !== id) return;
+        const first = table.querySelector(tableRows);
+        if (first?.dataset.topicId !== id) return;
 
-        const newTop = first.getBoundingClientRect().top;
-        if (Math.abs(newTop - oldTop) > 1) {
-            window.scrollBy({ top: newTop - oldTop, behavior: 'instant' });
+        pendingAnchor = null;
+        // If native scroll anchoring already kept the row in place, leave scrolling alone.
+        const delta = first.getBoundingClientRect().top - top;
+        if (Math.abs(delta) > 0.5) window.scrollBy({ top: delta, behavior: 'instant' });
+    }
+
+    function trimAfterAppend({ table, model, topics, count, lastId, url, startY }, join) {
+        // Let readers scroll freely during the request. Keep the history on a large backtrack.
+        if (pendingAnchor || document.hidden || location.href !== url || !table.isConnected
+            || table !== decoratedTable || model.get('topics') !== topics || topics.length <= count
+            || topics[count - 1]?.id !== lastId || startY - window.scrollY > window.innerHeight) return;
+
+        const rows = table.querySelectorAll(tableRows);
+        if (rows.length <= count || !processedRows.has(rows[count])
+            || rows[count - 1].dataset.topicId !== String(lastId)) return;
+
+        const header = document.querySelector('.d-header-wrap');
+        const edge = Math.max(0, header?.getBoundingClientRect().bottom ?? 0);
+        for (const row of rows) {
+            const { top, bottom, height } = row.getBoundingClientRect();
+            if (top >= window.innerHeight) return;
+            if (!height || bottom <= edge) continue;
+
+            // Anchor the current viewport, including a partially covered first row.
+            const id = row.dataset.topicId;
+            const cut = topics.findIndex(topic => String(topic.id) === id);
+            if (cut <= 0) return;
+            const anchor = { table, url, id, top };
+            pendingAnchor = anchor;
+            // One fallback only. Never pull the user back on a later scroll.
+            requestAnimationFrame(() => {
+                if (pendingAnchor !== anchor) return;
+                restoreAnchor();
+                pendingAnchor = null;
+            });
+            join(() => topics.splice(0, cut));
+            return;
         }
     }
 
@@ -372,20 +377,25 @@
                 const table = isHome() ? decoratedTable : null;
                 const model = table ? context?.model : null;
                 const topics = model?.get?.('topics');
-                const count = topics?.length;
-                const url = location.href;
+                const count = topics?.length ?? 0;
+                if (count < trimThreshold || document.hidden) return next();
+
+                const list = {
+                    table, model, topics, count, lastId: topics[count - 1].id,
+                    url: location.href, startY: window.scrollY,
+                };
                 const request = next();
-                if (count >= trimThreshold && typeof request?.then === 'function') {
-                    request.then(() => {
-                        if (location.href !== url || !table.isConnected || table !== decoratedTable
-                            || model.get('topics') !== topics || topics.length <= count) return;
-                        join(() => trimOldTopics(table, topics));
-                    }, () => {}).catch(error => {
-                        pendingTrim = null;
-                        console.warn('LINUX DO list trim skipped', error);
+                // Preserve the native request/spinner. Let the row observer decorate the append first.
+                request?.then?.(() => {
+                    if (document.hidden) return;
+                    requestAnimationFrame(() => {
+                        try {
+                            trimAfterAppend(list, join);
+                        } catch (error) {
+                            console.warn('LINUX DO list trim skipped', error);
+                        }
                     });
-                }
-                // Keep Discourse in charge of loading, its spinner, and any retry.
+                }, () => {});
                 return request;
             }) === true;
         });
@@ -407,27 +417,40 @@
 
     const style = document.createElement('style');
     style.textContent = [
-        '.ld-topic-created-table > thead > tr > th:is(.activity, .posts, .views),',
-        '.ld-topic-created-table > tbody > tr.topic-list-item > td:is(.activity, .posts, .views) { display: none !important; }',
-        '.ld-topic-created-table .ld-topic-created-cell {',
+        // The mobile list has a single native cell, not the desktop column layout.
+        'html:not(.mobile-view) #list-area table[data-ld-home] {',
+        '    width: 100%; table-layout: fixed;',
+        // Claim the remaining width even when the last-visit separator spans six columns.
+        '    & > thead > tr > th.default { width: 100%; }',
+        '    & > thead > tr > th.ld-topic-created-cell { width: 7.15rem; box-sizing: border-box; }',
+        '    & > thead > tr > th.posters { width: 6.5rem; box-sizing: border-box; }',
+        '    & > thead > tr > th:is(.activity, .posts, .views),',
+        '    & > tbody > tr.topic-list-item > td:is(.activity, .posts, .views) { display: none !important; }',
+        // Reserve column one on raw rows until updateRow inserts the actual time cell.
+        '    & > tbody > tr.topic-list-item:has(> td.main-link):not(:has(> td.ld-topic-created-cell))::before {',
+        '        content: ""; display: table-cell;',
+        '    }',
+        '    & > tbody > tr.topic-list-item > td.main-link { overflow-wrap: anywhere; }',
+        '}',
+        '[data-ld-home] .ld-topic-created-cell {',
         '    text-align: start; white-space: nowrap; padding: 0.55em 0.7em;',
         '}',
-        '.ld-topic-created-table td.ld-topic-created-cell {',
+        '[data-ld-home] td.ld-topic-created-cell {',
         '    color: var(--primary-high, inherit); font-size: var(--font-down-2, 0.758em); font-variant-numeric: tabular-nums;',
         '    line-height: 1.28; vertical-align: middle; padding-block: 0.35em;',
         '}',
-        '.ld-topic-created-table td.ld-topic-created-cell > * { display: block; }',
-        '.ld-topic-created-table .ld-topic-reply-count {',
+        '[data-ld-home] td.ld-topic-created-cell > * { display: block; }',
+        '[data-ld-home] .ld-topic-reply-count {',
         '    display: inline-block; margin-inline-start: 0.4em; padding: 0.12em 0.55em;',
         '    border-radius: 999px; white-space: nowrap; vertical-align: 0.08em;',
         '    color: var(--primary-high, inherit); font-size: var(--font-down-2, 0.758em);',
         '    background-color: color-mix(in srgb, var(--primary) 7%, transparent);',
         '    line-height: 1.3; font-variant-numeric: tabular-nums;',
         '}',
-        '.ld-topic-created-table :is(th, td).posters { text-align: center; width: 1%; }',
-        '.ld-topic-created-table td.posters { vertical-align: middle; }',
-        '.ld-topic-created-table td.posters > a:has(img.avatar):not(.ld-topic-author) { display: none !important; }',
-        '#list-area table.ld-topic-created-table > tbody > tr.topic-list-item > td.posters > a.ld-topic-author {',
+        '[data-ld-home] :is(th, td).posters { text-align: center; }',
+        '[data-ld-home] td.posters { vertical-align: middle; }',
+        '[data-ld-home] td.posters > a:has(img.avatar):not(.ld-topic-author) { display: none !important; }',
+        '#list-area table[data-ld-home] > tbody > tr.topic-list-item > td.posters > a.ld-topic-author {',
         '    display: flex !important; float: none !important;',
         '    flex-direction: column; align-items: center; gap: 0.16em;',
         '    inline-size: max-content; max-inline-size: 100%; margin: 0 auto;',
@@ -437,11 +460,11 @@
         '    font-size: var(--font-down-2, 0.758em); line-height: 1.2;',
         '}',
         ...ageBands.map(({ days, light, dark }) =>
-            '.ld-topic-created-table > tbody > tr[data-ld-topic-age="' + days + '"] {'
+            '[data-ld-home] > tbody > tr[data-ld-topic-age="' + days + '"] {'
             + ' --ld-topic-age-fill: light-dark(' + light + ', ' + dark + '); }'
         ),
-        '#list-area .ld-topic-created-table > tbody > tr[data-ld-topic-age],',
-        '#list-area .ld-topic-created-table > tbody > tr[data-ld-topic-age] > td {',
+        '#list-area [data-ld-home] > tbody > tr[data-ld-topic-age],',
+        '#list-area [data-ld-home] > tbody > tr[data-ld-topic-age] > td {',
         '    background-color: var(--ld-topic-age-fill);',
         '}',
     ].join('\n');

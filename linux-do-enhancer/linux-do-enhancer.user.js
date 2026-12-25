@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 帖内优化
 // @namespace    http://tampermonkey.net/
-// @version      202612.2
+// @version      202612.3
 // @description  帖子标题显示优化、帖内树形评论、帖子内容紧凑结构。
 // @author       lic93332
 // @homepageURL  https://github.com/lic93332
@@ -239,6 +239,62 @@
             if (original) Object.defineProperty(target, key, original);
             else delete target[key];
         };
+    }
+
+    function protectToc(owner, currentTree) {
+        const undo = [];
+        const restore = () => {
+            for (const action of undo.splice(0).reverse()) cleanUp(action);
+        };
+        try {
+            const toc = owner.lookup('service:toc-processor');
+            const marker = Symbol.for('ld-native-tree-batch.toc');
+            const { getCurrentPost: getPost, checkPostforTOC: check, shouldDisplayToc: shouldDisplay } = toc ?? {};
+            if ([getPost, check, shouldDisplay].some(method => typeof method !== 'function' || method[marker])) return;
+
+            const treeFor = topic => {
+                const name = toc.router?.currentRouteName;
+                if (typeof name === 'string' && name.includes('docs')) return null;
+                const state = currentTree();
+                return state && state.topic === topic ? state : null;
+            };
+            const wrap = (name, method) => {
+                method[marker] = true;
+                undo.push(replaceMethod(toc, name, method));
+            };
+
+            let checking = null;
+            wrap('getCurrentPost', function (...args) {
+                const original = getPost.apply(this, args);
+                if (this !== toc) return original;
+                const [topic] = args;
+                const state = original == null ? treeFor(topic) : null;
+                const floor = state && topic.currentPost;
+                const cached = typeof floor === 'number' || typeof floor === 'string' ? state.posts.get(Number(floor)) : undefined;
+                const post = original ?? cached;
+                if (checking && checking.topic === topic) checking.missing = post == null;
+                return post ?? original;
+            });
+            wrap('checkPostforTOC', function (...args) {
+                const [topic] = args;
+                const previous = checking;
+                checking = this === toc && treeFor(topic) ? { topic, missing: false } : null;
+                try {
+                    return check.apply(this, args);
+                } finally {
+                    checking = previous;
+                }
+            });
+            wrap('shouldDisplayToc', function (...args) {
+                // Use DiscoTOC's normal no-TOC path when neither source has this floor.
+                if (this === toc && args[0] == null && checking?.missing && treeFor(checking.topic)) return false;
+                return shouldDisplay.apply(this, args);
+            });
+            return restore;
+        } catch (error) {
+            restore();
+            console.warn('LINUX DO 未能启用树形目录兼容，保留原生目录', error);
+        }
     }
 
     function skipEmptyTopicTimers(backburner, isManaged) {
@@ -661,6 +717,7 @@
             cleanUp(old.stopTail);
             for (const view of old.views) cleanUp(() => join(() => view.destroy()));
             cleanUp(() => old.host?.remove());
+            cleanUp(old.restoreToc);
             cleanUp(old.restoreTimers);
         }
 
@@ -1276,6 +1333,7 @@
                 state.streamSnapshot = snapshot;
                 state.observedLastId = snapshot.at(-1);
                 bindTopicFooter(state);
+                state.restoreToc = protectToc(owner, currentTree);
                 observeReading(state);
                 watchTail(state);
                 native.classList.add('ld-tree-test-hide');

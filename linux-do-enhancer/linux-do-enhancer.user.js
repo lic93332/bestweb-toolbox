@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 帖内优化
 // @namespace    http://tampermonkey.net/
-// @version      202612.1
+// @version      202612.2
 // @description  帖子标题显示优化、帖内树形评论、帖子内容紧凑结构。
 // @author       lic93332
 // @homepageURL  https://github.com/lic93332
@@ -24,6 +24,7 @@
     const nativeSelector = '#topic .post-stream';
     const viewName = 'component:ld-native-tree-batch';
     const sortModes = ['old', 'new', 'top'];
+    const retryDelays = [350, 1200];
     const minute = 60_000;
     const hour = 60 * minute;
     const day = 24 * hour;
@@ -40,9 +41,12 @@
         'postSelected', 'selectBelow', 'selectReplies', 'togglePostSelection',
     ];
     let installed = false;
+    let installing = false;
+    let bootFailure;
 
     function nativeBatchTemplate(template, createTemplateFactory, BatchSort) {
-        const { block, scope, isStrictMode } = template().parsedLayout;
+        const { block, scope, isStrictMode } = template?.()?.parsedLayout ?? {};
+        if (!Array.isArray(block?.[0])) throw new Error('无法读取原生树形模板布局');
         const [statements, symbols, globals] = block;
         const modifier = 4;
         const openElement = 10;
@@ -89,7 +93,7 @@
                 match = { path: elements.slice(topic), body: statement };
             }
         }
-        if (!match || start !== -1 || elements.length || typeof scope !== 'function' || !scope().NestedSortSelector) {
+        if (!match || start !== -1 || elements.length || typeof scope !== 'function' || !scope()?.NestedSortSelector) {
             throw new Error('原生树形容器已变化');
         }
 
@@ -191,31 +195,63 @@
 
     function boot() {
         const load = page.requirejs;
-        if (installed || !load?.has?.('discourse/lib/url')) return;
-        const controller = load('discourse/lib/url').default.container?.lookup('controller:topic');
-        if (!controller) return;
-
-        installed = true;
-        document.removeEventListener('discourse:navigation-complete', boot);
-
+        if (installed || installing || !load?.has?.('discourse/lib/url')) return;
+        const undo = [];
+        installing = true;
         try {
-            install(load, controller);
+            const discourseUrl = load('discourse/lib/url').default;
+            const controller = discourseUrl?.container?.lookup('controller:topic');
+            if (!controller) return;
+            install(load, controller, discourseUrl, cleanup => undo.push(cleanup));
+            document.removeEventListener('discourse:navigation-complete', boot);
+            installed = true;
         } catch (error) {
-            console.warn('LINUX DO 树形测试保留原生正文', error);
+            for (const cleanup of undo.reverse()) cleanUp(cleanup);
+            const reason = error?.message ?? String(error);
+            if (bootFailure !== reason) console.warn('LINUX DO 树形初始化失败，保留原生正文', error);
+            bootFailure = reason;
+        } finally {
+            installing = false;
         }
     }
 
-    function skipEmptyTopicTimers(backburner) {
+    function requireMethods(label, target, ...names) {
+        const missing = names.find(name => typeof target?.[name] !== 'function');
+        if (missing) throw new Error(label + ' 缺少 ' + missing);
+    }
+
+    function cleanUp(action) {
+        try {
+            action?.();
+        } catch (error) {
+            console.warn('LINUX DO 树形清理失败', error);
+        }
+    }
+
+    function replaceMethod(target, key, method) {
+        const original = Object.getOwnPropertyDescriptor(target, key);
+        Object.defineProperty(target, key, {
+            configurable: original?.configurable ?? true,
+            writable: true, enumerable: original?.enumerable ?? false, value: method,
+        });
+        return () => {
+            if (Object.getOwnPropertyDescriptor(target, key)?.value !== method) return;
+            if (original) Object.defineProperty(target, key, original);
+            else delete target[key];
+        };
+    }
+
+    function skipEmptyTopicTimers(backburner, isManaged) {
         const scheduleExpired = backburner?._scheduleExpiredTimers;
         if (typeof scheduleExpired !== 'function') return;
 
-        backburner._scheduleExpiredTimers = function (...args) {
-            const timers = this._timers;
+        return replaceMethod(backburner, '_scheduleExpiredTimers', function (...args) {
             // An empty callback makes Backburner abort before draining any later timers.
             // Match its six-slot layout and the malformed timer observed on the topic page.
-            if (location.pathname.startsWith('/t/') && Array.isArray(timers) && timers.length % 6 === 0) {
+            const timers = this._timers;
+            if (this === backburner && isManaged() && Array.isArray(timers) && timers.length % 6 === 0) {
                 const now = this._platform?.now?.();
-                for (let index = 0; index < timers.length && timers[index] <= now;) {
+                for (let index = 0; index < timers.length && typeof timers[index] === 'number' && timers[index] <= now;) {
                     if (typeof timers[index + 1] === 'number' && timers[index + 2] === undefined
                         && timers[index + 3] === undefined && Array.isArray(timers[index + 4])) {
                         timers.splice(index, 6);
@@ -225,11 +261,12 @@
                 }
             }
             return scheduleExpired.apply(this, args);
-        };
+        });
     }
 
-    function install(load, controller) {
+    function install(load, controller, discourseUrl, onCleanup) {
         const owner = load('@ember/application').getOwner(controller);
+        requireMethods('Ember 容器', owner, 'lookup', 'register', 'unregister', 'factoryFor');
         const { default: Classic, getComponentTemplate, setComponentTemplate } = load('@ember/component');
         const Glimmer = load('@glimmer/component').default;
         const EmberObject = load('@ember/object').default;
@@ -239,8 +276,6 @@
         const { createTemplateFactory } = load('@ember/template-factory');
         const { modifier } = load('ember-modifier');
         const { join, schedule: scheduleRunLoop, _backburner } = load('@ember/runloop');
-        skipEmptyTopicTimers(_backburner);
-        const discourseUrl = load('discourse/lib/url').default;
         const screen = owner.lookup('service:screen-track');
         const events = owner.lookup('service:app-events');
         const site = owner.lookup('service:site');
@@ -250,6 +285,17 @@
         const search = owner.lookup('service:search');
         const searchHighlight = load('discourse/lib/highlight-search').default;
         const { highlightQuote } = load('discourse/lib/quote');
+        requireMethods('帖子导航', discourseUrl, 'jumpToPost', 'navigatedToPost', 'replaceState', 'routeTo');
+        requireMethods('帖子控制器', controller, 'replyToPost', 'jumpBottom', 'notifyPropertyChange',
+            'currentPostChanged', 'currentPostScrolled');
+        requireMethods('阅读跟踪', screen, 'setOnscreen');
+        requireMethods('站点事件', events, 'on', 'off', 'trigger');
+        requireMethods('站点路由', router, 'on', 'off', 'transitionTo');
+        requireMethods('键盘导航', keyboard,
+            typeof keyboard?._moveAmongNestedPosts === 'function' ? '_moveAmongNestedPosts' : '_findArticles');
+        if (!site?.siteSettings || typeof searchHighlight !== 'function' || typeof highlightQuote !== 'function') {
+            throw new Error('站点设置或原生高亮组件不可用');
+        }
         const decorated = new WeakMap();
         const pinsByTopic = new Map();
 
@@ -314,7 +360,9 @@
             layout: mountTemplate(createTemplateFactory),
             multiSelect: readOnly('topicController.multiSelect'),
         });
+        if (owner.hasRegistration?.(viewName)) throw new Error('树形组件已注册');
         owner.register(viewName, Wrapper);
+        onCleanup(() => owner.unregister(viewName));
 
         const menu = '.post-menu-area > .post-controls > .actions';
         const menuButtons = ':is(' + menu + ' > :is(button,a):not(.discourse-reactions-counter), '
@@ -366,12 +414,25 @@
             '.ld-tree-test-tail { min-height: 24px; overflow-anchor: none; color: var(--primary-medium); text-align: center; }',
         ].join('\n');
         document.head.append(style);
+        onCleanup(() => style.remove());
 
         let active = null;
         let pending = false;
-        let failedNative = null;
+        let disposed = false;
+        let failedTree = null;
         let jumpSequence = 0;
         let nativeThread = null;
+        let failedThreadAddress = null;
+        onCleanup(() => {
+            disposed = true;
+            stop();
+            releaseNativeThread(nativeThread);
+        });
+
+        const onEvent = (name, handler) => {
+            events.on(name, null, handler);
+            onCleanup(() => events.off(name, null, handler));
+        };
 
         const topicActions = Object.fromEntries(actions.map(action => [action, (...args) => {
             if (action === 'replyToPost') return controller.replyToPost(args[0]);
@@ -406,9 +467,15 @@
             return true;
         }
 
+        function ownsTree(state) {
+            return active === state && controller.model === state.topic && state.native.isConnected
+                && state.topic.postStream === state.stream && (!state.host || state.host.isConnected)
+                && route()?.topicId === Number(state.topic.id) && !hasFilter(state.stream)
+                && !document.getElementById('ldr-native-tree-toolbar');
+        }
+
         function currentTree() {
-            return active?.host?.isConnected && !active.host.hidden
-                && controller.model === active.topic && !hasFilter(active.stream) ? active : null;
+            return active?.host?.isConnected && !active.host.hidden && ownsTree(active) ? active : null;
         }
 
         function decorateHighlights(state, article, explicitQuote) {
@@ -479,12 +546,25 @@
             state.queueProgress?.();
         }
 
-        async function jumpToTree(state, floor, options = {}) {
+        function beginJump(destination = location.pathname) {
+            const source = location.pathname;
+            return {
+                generation: ++jumpSequence,
+                atAddress: () => location.pathname === source || location.pathname === destination,
+            };
+        }
+
+        function jumpRequested(state, request) {
+            return request.generation === jumpSequence && request.atAddress() && controller.model === state.topic
+                && state.topic.postStream === state.stream && !hasFilter(state.stream);
+        }
+
+        async function jumpToTree(state, floor, options, request) {
             const number = Number(floor);
             if (!Number.isInteger(number) || number < 1) return false;
-            const generation = ++jumpSequence;
-            state.jumping = generation;
-            const stillCurrent = () => active === state && generation === jumpSequence && !hasFilter(state.stream);
+            state.jumping = request.generation;
+            state.jumpAddress = request.atAddress;
+            const stillRequested = () => jumpRequested(state, request) && (!active || active === state);
             try {
                 let article = visibleNode(state, number);
                 if (!article && state.posts.has(number)) article = expandPath(state, number);
@@ -492,40 +572,52 @@
                     let target = state.stream.postForPostNumber(number);
                     if (!target) {
                         await state.stream.refresh({ nearPost: number, refreshInPlace: true });
-                        if (!stillCurrent()) return true;
+                        if (!stillRequested()) return true;
                         const nearest = state.stream.closestPostNumberFor(number);
                         target = state.stream.postForPostNumber(nearest);
                     }
-                    if (target && stillCurrent()) {
-                        state = beginTree(state.topic, state.native, state.stream, target.post_number);
-                        state.jumping = generation;
-                        await state.ready;
-                        if (!stillCurrent()) return true;
+                    if (target && ownsTree(state)) {
+                        state = beginTree(state.topic, state.native, state.stream, target.post_number, request);
+                        const ready = await state.ready;
+                        if (!stillRequested()) return true;
+                        if (!ready) return false;
                         article = visibleNode(state, target.post_number);
                     }
                 }
-                if (!article || !stillCurrent()) return false;
+                if (!stillRequested()) return true;
+                if (!article || !ownsTree(state)) return false;
                 goToArticle(state, article, options);
                 return true;
+            } catch (error) {
+                if (!stillRequested()) return true;
+                throw error;
             } finally {
-                if (state.jumping === generation) state.jumping = null;
+                if (state.jumping === request.generation) {
+                    state.jumping = null;
+                    state.queueProgress?.();
+                }
             }
         }
 
-        function requestJump(state, floor, opts, fallback) {
-            void jumpToTree(state, floor, opts ?? {}).then(done => {
-                if (!done) fallback?.();
-            }).catch(error => {
-                console.warn('LINUX DO 树形定位失败', error);
-                fallback?.();
-            });
+        function requestJump(state, floor, opts, fallback, request = beginJump()) {
+            const result = jumpToTree(state, floor, opts ?? {}, request);
+            const useNative = error => {
+                if (!jumpRequested(state, request)) return;
+                if (active?.topic === state.topic) {
+                    fallbackTree(active, '定位', error ?? new Error('树中找不到指定楼层'), false);
+                }
+                return fallback?.();
+            };
+            void result.then(done => { if (!done) return useNative(); }, useNative)
+                .catch(error => console.warn('LINUX DO 原生定位失败', error));
         }
         function reachedTreeTail(state, viewportHeight = window.innerHeight) {
             return state.tail.isConnected && state.tail.getBoundingClientRect().top <= viewportHeight + 2;
         }
 
         function treeIsComplete(state) {
-            return state.completedId !== null && state.completedId === state.stream.stream.at(-1);
+            const ids = state.stream.stream;
+            return state.completedId !== null && state.completedId === ids.at(-1) && sameIds(ids, state.streamSnapshot);
         }
 
         function setTreeCompletion(state, postId) {
@@ -560,28 +652,80 @@
             const old = active;
             active = null;
             if (!old) return;
-            old.bottom?.disconnect();
-            if (old.checkTail) {
-                window.removeEventListener('scroll', old.checkTail);
-                document.removeEventListener('scroll', old.checkTail);
+            // Do not let a failing native service or view teardown leave the topic hidden.
+            cleanUp(() => old.native.classList.remove('ld-tree-test-hide'));
+            if (old.host) old.host.hidden = true;
+            cleanUp(old.cancelRetry);
+            cleanUp(old.restoreFooter);
+            cleanUp(old.stopReading);
+            cleanUp(old.stopTail);
+            for (const view of old.views) cleanUp(() => join(() => view.destroy()));
+            cleanUp(() => old.host?.remove());
+            cleanUp(old.restoreTimers);
+        }
+
+        function fallbackTree(state, stage, error, preservePosition = true) {
+            if (active !== state) return;
+            const visible = state.host?.isConnected && !state.host.hidden && ownsTree(state);
+            failedTree = { native: state.native, stream: state.stream, floor: route()?.floor || state.floor,
+                retryAfter: Date.now() + 5000 };
+            stop();
+            console.warn('LINUX DO 树形' + stage + '失败，已恢复原生正文', error);
+            if (preservePosition && visible && !state.jumping) {
+                const article = state.native.querySelector('[data-post-number="' + state.floor + '"]');
+                if (article?.getClientRects().length) {
+                    cleanUp(() => onTarget(article));
+                } else {
+                    void jumpInNative(state, state.floor).catch(cause => console.warn('LINUX DO 无法恢复原生阅读位置', cause));
+                }
             }
-            old.stopReading?.();
-            if (old.host) {
-                join(() => old.views.forEach(view => view.destroy()));
-                old.host.remove();
-                old.native.classList.remove('ld-tree-test-hide');
-            }
-            old.restoreFooter?.();
         }
 
         async function loadPosts(state, ids) {
             const loaded = new Map();
             for (let offset = 0; offset < ids.length; offset += 20) {
-                if (active !== state) return [];
+                if (!ownsTree(state)) return [];
                 const posts = await state.stream.findPostsByIds(ids.slice(offset, offset + 20));
                 for (const post of posts) loaded.set(post.id, post);
             }
             return ids.map(id => loaded.get(id)).filter(Boolean);
+        }
+
+        function sameIds(left, right) {
+            return left.length === right.length && left.every((id, index) => id === right[index]);
+        }
+
+        async function loadCompletePosts(state, requested) {
+            const posts = await loadPosts(state, requested);
+            if (!ownsTree(state)) return null;
+            if (posts.length !== requested.length) {
+                throw new Error('帖子返回不完整（' + posts.length + '/' + requested.length + '）');
+            }
+            return posts;
+        }
+
+        async function retryData(state, load, commit) {
+            for (let attempt = 0; ownsTree(state); attempt++) {
+                let result;
+                try {
+                    result = await load();
+                    if (!result || !ownsTree(state)) return false;
+                    if (!sameIds(result.snapshot, state.stream.stream)) throw new Error('加载期间帖子列表已变化');
+                } catch (error) {
+                    if (!ownsTree(state)) return false;
+                    if (attempt === retryDelays.length) throw error;
+                    if (state.tail) state.tail.textContent = '加载失败，正在重试…';
+                    await new Promise(resolve => {
+                        const timer = setTimeout(resolve, retryDelays[attempt]);
+                        state.cancelRetry = () => { clearTimeout(timer); resolve(); };
+                    });
+                    state.cancelRetry = null;
+                    continue;
+                }
+                // Commit against the same stream that was requested, without another await.
+                return commit(result);
+            }
+            return false;
         }
 
         function makeBatch(state, posts) {
@@ -732,8 +876,8 @@
                     throw new Error('原生树形视图没有完整显示本批楼层');
                 }
             } catch (error) {
-                if (view) join(() => view.destroy());
-                section.remove();
+                if (view) cleanUp(() => join(() => view.destroy()));
+                cleanUp(() => section.remove());
                 throw error;
             }
 
@@ -810,53 +954,54 @@
 
         async function syncStream(state) {
             if (state.reconciling || state.loading || state.jumping) return;
-            const currentIds = state.stream.stream;
-            if (currentIds.length === state.streamSnapshot.length
-                && currentIds.every((id, index) => id === state.streamSnapshot[index])) return;
-            const ids = currentIds.slice();
+            if (sameIds(state.stream.stream, state.streamSnapshot)) return;
             state.reconciling = true;
             try {
-                const membership = new Set(ids);
-                const past = new Set(state.streamSnapshot);
-                const startIndex = ids.findIndex(id => state.handledIds.has(id));
-                const lastIndex = ids.findLastIndex(id => state.handledIds.has(id));
-                const inserted = startIndex < 0 ? [] : ids.slice(startIndex, lastIndex + 1)
-                    .filter(id => id > 0 && !past.has(id));
-                const recovered = await loadPosts(state, inserted);
-                if (currentTree() !== state) return;
-                const incoming = new Map();
-                for (const post of recovered) {
-                    const batch = state.batches.find(part => post.post_number <= part.last);
-                    if (batch && post.post_number >= state.batches[0].first) {
+                await retryData(state, async () => {
+                    const snapshot = state.stream.stream.slice();
+                    const startIndex = state.fromStart ? 0 : snapshot.findIndex(id => state.handledIds.has(id));
+                    const lastIndex = snapshot.findLastIndex(id => state.handledIds.has(id));
+                    const inserted = startIndex < 0 ? [] : snapshot.slice(startIndex, lastIndex + 1)
+                        .filter(id => id > 0 && !state.handledIds.has(id));
+                    const recovered = await loadCompletePosts(state, inserted);
+                    return recovered && { snapshot, recovered };
+                }, ({ snapshot, recovered }) => {
+                    const membership = new Set(snapshot);
+                    const incoming = new Map();
+                    for (const post of recovered) {
+                        const batch = state.batches.find(part => post.post_number <= part.last) ?? state.batches.at(-1);
                         if (!incoming.has(batch)) incoming.set(batch, []);
                         incoming.get(batch).push(post);
-                        state.handledIds.add(post.id);
                     }
-                }
-                const removedFloors = new Set([...state.posts.values()]
-                    .filter(post => !membership.has(post.id)).map(post => post.post_number));
-                const anchor = captureAnchor(state, removedFloors);
-                join(() => {
-                    for (const batch of [...state.batches]) {
-                        const retained = batch.posts.filter(post => membership.has(post.id));
-                        const added = incoming.get(batch) ?? [];
-                        if (!added.length && retained.length === batch.posts.length) continue;
-                        rebuildBatch(state, batch, [...retained, ...added].sort((a, b) => a.post_number - b.post_number));
+                    const removedFloors = new Set([...state.posts.values()]
+                        .filter(post => !membership.has(post.id)).map(post => post.post_number));
+                    const anchor = captureAnchor(state, removedFloors);
+                    join(() => {
+                        for (const batch of [...state.batches]) {
+                            const retained = batch.posts.filter(post => membership.has(post.id));
+                            const added = incoming.get(batch) ?? [];
+                            if (!added.length && retained.length === batch.posts.length) continue;
+                            rebuildBatch(state, batch, [...retained, ...added].sort((a, b) => a.post_number - b.post_number));
+                        }
+                        const first = state.batches[0];
+                        first?.view.set('primary', true);
+                        first?.section.querySelector('.ld-tree-divider')?.remove();
+                        scheduleRunLoop('afterRender', () => restoreAnchor(state, anchor));
+                    });
+                    if (!state.batches.length) throw new Error('帖子列表不再包含已显示的楼层');
+                    const wasComplete = treeIsComplete(state);
+                    state.streamSnapshot = snapshot;
+                    if (treeIsComplete(state) !== wasComplete) join(() => controller.notifyPropertyChange('loadedAllPosts'));
+                    for (const id of state.handledIds) {
+                        if (!membership.has(id)) state.handledIds.delete(id);
                     }
-                    const first = state.batches[0];
-                    first?.view.set('primary', true);
-                    first?.section.querySelector('.ld-tree-divider')?.remove();
-                    scheduleRunLoop('afterRender', () => restoreAnchor(state, anchor));
+                    for (const post of recovered) state.handledIds.add(post.id);
                 });
-                state.streamSnapshot = ids;
-                if (!state.batches.length) {
-                    failedNative = state.native;
-                    stop();
-                }
             } catch (error) {
-                console.warn('LINUX DO 树形同步失败', error);
+                fallbackTree(state, '同步', error);
             } finally {
                 state.reconciling = false;
+                state.tail.textContent = '';
                 state.checkTail?.();
             }
         }
@@ -870,10 +1015,8 @@
             let currentArticle = null;
 
             const tracksTopic = () => String(screen._topicId) === String(state.topic.id);
-            const activeTree = () => active === state && controller.model === state.topic
-                && state.host.isConnected && !state.host.hidden;
+            const activeTree = () => ownsTree(state) && state.host.isConnected && !state.host.hidden;
             const setOnscreen = screen.setOnscreen;
-            const originalMethod = Object.getOwnPropertyDescriptor(screen, 'setOnscreen');
 
             // The hidden linear stream must not overwrite the tree's visible posts.
             const filterLinearStream = function (onscreen, readOnscreen) {
@@ -885,7 +1028,7 @@
 
             function updateProgress() {
                 progressTimer = null;
-                if (!activeTree()) return;
+                if (!activeTree() || state.jumping) return;
 
                 articles ??= [...state.host.querySelectorAll(articleSelector)]
                     .filter(article => article.getClientRects().length > 0);
@@ -988,8 +1131,8 @@
                 queueProgress();
             };
             const refreshClocks = setInterval(() => {
-                if (!activeTree() || document.hidden || !document.hasFocus()) return;
-                if (hasFilter(state.stream)) {
+                if (active !== state || document.hidden || !document.hasFocus()) return;
+                if (!activeTree()) {
                     schedule();
                     return;
                 }
@@ -1006,6 +1149,7 @@
                 lastTimeMinute = currentMinute;
                 for (const time of times.values()) renderPostTime(time, now);
             }, 500);
+            let restoreOnscreen;
             state.stopReading = () => {
                 clearInterval(refreshClocks);
                 clearTimeout(progressTimer);
@@ -1014,14 +1158,11 @@
                 window.removeEventListener('scroll', queueProgress);
                 window.removeEventListener('resize', resize);
                 document.removeEventListener('visibilitychange', queueProgress);
-                if (screen.setOnscreen === filterLinearStream) {
-                    if (originalMethod) Object.defineProperty(screen, 'setOnscreen', originalMethod);
-                    else delete screen.setOnscreen;
-                }
+                cleanUp(restoreOnscreen);
                 if (tracksTopic()) publish([], []);
             };
 
-            screen.setOnscreen = filterLinearStream;
+            restoreOnscreen = replaceMethod(screen, 'setOnscreen', filterLinearStream);
             changes.observe(state.host, { childList: true, subtree: true });
             layout.observe(state.host);
             window.addEventListener('scroll', queueProgress, { passive: true });
@@ -1032,108 +1173,144 @@
         }
 
         async function append(state) {
-            if (active !== state || state.loading || state.reconciling || Date.now() < state.retryAfter) return;
-            const ids = state.stream.stream;
-            let index = ids.indexOf(state.last);
-            if (index < 0) index = ids.findLastIndex(id => state.handledIds.has(id));
-            if (index < 0) {
-                failedNative = state.native;
-                stop();
+            if (currentTree() !== state || state.loading || state.reconciling) return;
+            const lastId = state.stream.stream.at(-1);
+            if (lastId > 0 && lastId === state.last) {
+                setTreeCompletion(state, lastId);
                 return;
             }
-            const requested = ids.slice(index + 1, index + 1 + nextLimit);
-            if (!requested.length) {
-                const lastId = ids.at(-1);
-                if (lastId > 0) setTreeCompletion(state, lastId);
-                return;
-            }
-            setTreeCompletion(state, null);
-
             state.loading = true;
             state.tail.textContent = '加载中…';
+            let appended = false;
             try {
-                const posts = await loadPosts(state, requested);
-                if (active !== state) return;
-                if (posts.length) mountBatch(state, posts);
-                state.last = requested.at(-1);
-                for (const id of requested) state.handledIds.add(id);
-                state.tail.textContent = '';
-                queueMicrotask(state.checkTail);
+                await retryData(state, async () => {
+                    const snapshot = state.stream.stream.slice();
+                    const ids = snapshot.filter(id => id > 0);
+                    let index = ids.indexOf(state.last);
+                    if (index < 0) index = ids.findLastIndex(id => state.handledIds.has(id));
+                    if (index < 0) throw new Error('续载前找不到已显示的楼层');
+                    const requested = ids.slice(index + 1).filter(id => !state.handledIds.has(id)).slice(0, nextLimit);
+                    const posts = await loadCompletePosts(state, requested);
+                    return posts && { snapshot, posts };
+                }, ({ snapshot, posts }) => {
+                    if (!posts.length) {
+                        const end = snapshot.at(-1);
+                        if (end > 0) setTreeCompletion(state, end);
+                        return;
+                    }
+                    setTreeCompletion(state, null);
+                    mountBatch(state, posts);
+                    state.last = posts.at(-1).id;
+                    for (const post of posts) state.handledIds.add(post.id);
+                    appended = true;
+                });
             } catch (error) {
-                if (active !== state) return;
-                state.retryAfter = Date.now() + 1500;
-                state.tail.textContent = '续载失败，继续向下滚动可重试';
-                console.warn('LINUX DO 树形测试续载失败', error);
+                fallbackTree(state, '续载', error);
             } finally {
                 state.loading = false;
+                state.tail.textContent = '';
+                if (appended) queueMicrotask(() => state.checkTail?.());
             }
         }
 
         function watchTail(state) {
             state.checkTail = () => {
-                if (active !== state || !state.tail.isConnected) return;
+                if (currentTree() !== state || !state.tail.isConnected) return;
                 if (reachedTreeTail(state)) void append(state);
             };
-            state.bottom = new IntersectionObserver(state.checkTail);
-            state.bottom.observe(state.tail);
+            const bottom = new IntersectionObserver(state.checkTail);
+            state.stopTail = () => {
+                bottom.disconnect();
+                window.removeEventListener('scroll', state.checkTail);
+                document.removeEventListener('scroll', state.checkTail);
+            };
+            bottom.observe(state.tail);
             window.addEventListener('scroll', state.checkTail, { passive: true });
             document.addEventListener('scroll', state.checkTail, { passive: true });
         }
 
         async function start(state, floor) {
             const { native, stream } = state;
-            const ids = stream.stream;
-            const target = stream.postForPostNumber(floor);
-            const targetIndex = target ? ids.indexOf(target.id) : -1;
-            const windowStart = ids.indexOf(stream.posts[0]?.id);
-            const from = ids.length <= firstLimit || targetIndex < firstLimit ? 0 : Math.max(0, windowStart);
-            const requested = ids.slice(from, from + firstLimit);
-            const posts = await loadPosts(state, requested);
-            if (active !== state || !native.isConnected || !posts.length) return;
+            let refreshed = false;
+            return retryData(state, async () => {
+                let snapshot = stream.stream.slice();
+                let ids = snapshot.filter(id => id > 0);
+                let targetIndex = ids.indexOf(stream.postForPostNumber(floor)?.id);
+                if (targetIndex < 0 && floor > firstLimit && ids.length > firstLimit && !refreshed) {
+                    await stream.refresh({ nearPost: floor, refreshInPlace: true });
+                    if (!ownsTree(state)) return null;
+                    snapshot = stream.stream.slice();
+                    ids = snapshot.filter(id => id > 0);
+                    targetIndex = ids.indexOf(stream.postForPostNumber(floor)?.id);
+                    refreshed = targetIndex >= 0;
+                }
+                const windowStart = ids.indexOf(stream.posts[0]?.id);
+                let from = 0;
+                if (targetIndex >= firstLimit) {
+                    from = windowStart >= 0 && windowStart <= targetIndex && targetIndex < windowStart + firstLimit
+                        ? windowStart : Math.min(targetIndex - Math.floor(firstLimit / 2), ids.length - firstLimit);
+                }
+                const posts = await loadCompletePosts(state, ids.slice(from, from + firstLimit));
+                if (!posts) return null;
+                if (!posts.some(post => post.post_number === floor)) throw new Error('首批数据不包含第 ' + floor + ' 楼');
+                return { snapshot, posts, from };
+            }, ({ snapshot, posts, from }) => {
+                if (state.jumping && (state.jumping !== jumpSequence || !state.jumpAddress())) return false;
+                state.host = document.createElement('div');
+                state.host.className = 'ld-tree-test';
+                state.host.hidden = true;
+                state.tail = document.createElement('div');
+                state.tail.className = 'ld-tree-test-tail';
+                state.tail.setAttribute('role', 'status');
+                state.host.append(state.tail);
+                native.before(state.host);
 
-            state.host = document.createElement('div');
-            state.host.className = 'ld-tree-test';
-            state.host.hidden = true;
-            state.tail = document.createElement('div');
-            state.tail.className = 'ld-tree-test-tail';
-            state.tail.setAttribute('role', 'status');
-            state.host.append(state.tail);
-            native.before(state.host);
+                state.restoreTimers = skipEmptyTopicTimers(_backburner, () => ownsTree(state));
+                mountBatch(state, posts);
+                const targetArticle = findFloor(state, floor);
+                if (!targetArticle) throw new Error('当前楼层不在首批原生树中');
 
-            mountBatch(state, posts);
-            const targetArticle = findFloor(state, floor);
-            if (!targetArticle) throw new Error('当前楼层不在首批原生树中');
-
-            state.last = requested.at(-1);
-            for (const id of requested) state.handledIds.add(id);
-            state.streamSnapshot = stream.stream.slice();
-            state.observedLastId = stream.stream.at(-1);
-            native.classList.add('ld-tree-test-hide');
-            state.host.hidden = false;
-            bindTopicFooter(state);
-            observeReading(state);
-            watchTail(state);
-            onTarget(targetArticle);
-            state.checkTail();
-            state.queueProgress();
-            void loadPins(state);
+                state.last = posts.at(-1).id;
+                for (const post of posts) state.handledIds.add(post.id);
+                state.fromStart = from === 0;
+                state.streamSnapshot = snapshot;
+                state.observedLastId = snapshot.at(-1);
+                bindTopicFooter(state);
+                observeReading(state);
+                watchTail(state);
+                native.classList.add('ld-tree-test-hide');
+                state.host.hidden = false;
+                onTarget(targetArticle);
+                state.checkTail();
+                state.queueProgress();
+                void loadPins(state).catch(error => console.warn('LINUX DO 树形置顶信息加载失败', error));
+                return true;
+            });
         }
 
         async function activateNativeThread(request) {
             let lastError;
-            const current = () => nativeThread === request && controller.model === request.topic;
+            const current = () => nativeThread === request && controller.model === request.topic
+                && route()?.topicId === Number(request.topic.id)
+                && (location.pathname === request.pathname || route()?.floor === request.floor);
             const displayed = () => document.querySelector('.nested-context-view [data-post-number="' + request.floor + '"]');
             for (let attempt = 0; attempt < 3; attempt++) {
                 // Let the original topic transition and its address updates settle first.
                 await new Promise(resolve => setTimeout(resolve, 350));
-                if (!current() || displayed()) return;
+                if (!current()) {
+                    releaseNativeThread(request);
+                    return;
+                }
+                if (displayed()) return;
                 const name = router.currentRouteName;
                 const topicRoute = name?.startsWith('topic.') && owner.lookup('route:' + name);
                 if (!topicRoute) continue;
                 try {
                     await join(() => {
+                        request.changed = true;
                         request.topic.set('is_nested_view', true);
-                        if (Number(topicRoute.paramsFor(name)?.nearPost) === request.floor) return topicRoute.refresh();
+                        if (Number(topicRoute.paramsFor?.(name)?.nearPost) === request.floor
+                            && typeof topicRoute.refresh === 'function') return topicRoute.refresh();
                         return router.transitionTo('topic.fromParamsNear', request.topic.slug, request.topic.id, request.floor, {
                             queryParams: { context: 0, sort: 'old' },
                         });
@@ -1141,27 +1318,44 @@
                 } catch (error) {
                     lastError = error;
                 }
-                if (displayed()) return;
+                if (current() && displayed()) return;
             }
             if (current()) {
-                request.topic.set('is_nested_view', request.original);
-                console.warn('LINUX DO 原生回复串打开失败', lastError);
+                failedThreadAddress = location.href;
+                releaseNativeThread(request);
+                console.warn('LINUX DO 原生回复串打开失败，保留原生页面', lastError ?? '没有找到目标回复串');
+                schedule();
+            }
+        }
+
+        function releaseNativeThread(request) {
+            if (!request || nativeThread !== request) return;
+            nativeThread = null;
+            if (request.changed && request.topic.is_nested_view === true) {
+                cleanUp(() => request.topic.set('is_nested_view', request.original));
             }
         }
 
         function nativeThreadRequested(topic, here) {
-            if (nativeThread && (nativeThread.topic !== topic || !new URL(location.href).searchParams.has('context'))) {
-                const previous = nativeThread;
-                nativeThread = null;
-                previous.topic.set('is_nested_view', previous.original);
+            const address = new URL(location.href);
+            const requested = /^#ld-tree-thread(?:-(\d+))?$/.exec(location.hash);
+            const floor = Number(requested?.[1]) || here?.floor;
+            if (nativeThread && (nativeThread.topic !== topic || here?.topicId !== Number(topic?.id)
+                || (floor && floor !== nativeThread.floor) || (!requested && !address.searchParams.has('context')))) {
+                releaseNativeThread(nativeThread);
             }
             if (nativeThread) return true;
-            const requested = /^#ld-tree-thread(?:-(\d+))?$/.exec(location.hash);
-            if (!requested || !here || Number(topic?.id) !== here.topicId) return false;
-            const floor = Number(requested[1]) || here.floor;
-            if (!floor) return false;
-            nativeThread = { topic, original: topic.is_nested_view, floor };
-            void activateNativeThread(nativeThread);
+            if (failedThreadAddress && failedThreadAddress !== address.href) failedThreadAddress = null;
+            if (!requested || !floor || here?.topicId !== Number(topic?.id) || failedThreadAddress === address.href) return false;
+            const request = { topic, original: topic.is_nested_view, floor, pathname: address.pathname, changed: false };
+            nativeThread = request;
+            void activateNativeThread(request).catch(error => {
+                if (nativeThread !== request) return;
+                failedThreadAddress = location.href;
+                releaseNativeThread(request);
+                console.warn('LINUX DO 原生回复串打开失败，保留原生页面', error);
+                schedule();
+            });
             return true;
         }
 
@@ -1182,12 +1376,21 @@
                 stop();
                 return;
             }
-            if (native === failedNative) return;
-
             const floor = here.floor || Number(topic.currentPost) || 1;
-            if (active?.topic === topic && active.native === native) {
-                if (active.jumping) return;
-                if (active.floor === floor || !active.views.length) return;
+            if (failedTree && (failedTree.native !== native || failedTree.stream !== stream || failedTree.floor !== floor)) {
+                failedTree = null;
+            }
+            if (failedTree && Date.now() < failedTree.retryAfter) return;
+            requireMethods('帖子流', stream, 'postForPostNumber', 'findPostsByIds', 'refresh', 'closestPostNumberFor');
+            if (active?.topic === topic && active.native === native && active.stream === stream
+                && (!active.host || active.host.isConnected)) {
+                if (active.jumping && active.jumpAddress()) return;
+                if (active.jumping) {
+                    ++jumpSequence;
+                    active.jumping = null;
+                    active.queueProgress?.();
+                }
+                if (active.floor === floor) return;
                 const target = findFloor(active, floor);
                 if (target) {
                     active.floor = floor;
@@ -1200,39 +1403,92 @@
             beginTree(topic, native, stream, floor);
         }
 
-        function beginTree(topic, native, stream, floor) {
+        function beginTree(topic, native, stream, floor, request = null) {
+            if (!request) ++jumpSequence;
             stop();
             const state = {
-                topic, native, stream, floor, retryAfter: 0, views: [],
+                topic, native, stream, floor, views: [],
+                jumping: request?.generation, jumpAddress: request?.atAddress,
                 completedId: null, handledIds: new Set(), batches: [], streamSnapshot: [],
                 posts: new Map(), parents: new Map(), outsideParents: new Map(),
             };
             active = state;
-            state.ready = start(state, floor).catch(error => {
-                if (active !== state) return;
-                failedNative = native;
-                stop();
-                console.warn('LINUX DO 树形测试已恢复原生正文', error);
+            state.ready = start(state, floor).then(ready => {
+                if (!ready && active === state) stop();
+                return ready;
+            }).catch(error => {
+                fallbackTree(state, '启动', error);
+                return false;
             });
             return state;
         }
 
         function schedule() {
-            if (pending) return;
+            if (pending || disposed) return;
             pending = true;
-            queueMicrotask(sync);
+            queueMicrotask(() => {
+                if (disposed) return;
+                try {
+                    sync();
+                } catch (error) {
+                    if (active) fallbackTree(active, '识别或切换', error);
+                    else console.warn('LINUX DO 无法识别原生正文，未启用树形', error);
+                }
+            });
         }
 
         // The original navigation and selection services still own their user actions.
         const nativeJump = discourseUrl.jumpToPost;
-        discourseUrl.jumpToPost = function (floor, options) {
+        async function jumpInNative(state, floor, options, receiver = discourseUrl) {
+            const number = Number(floor);
+            if (!Number.isInteger(number) || number <= 0) return nativeJump.call(receiver, floor, options);
+            const pathname = location.pathname;
+            const generation = jumpSequence;
+            const input = new AbortController();
+            const stillRequested = () => !input.signal.aborted && !active && jumpSequence === generation
+                && pathname === location.pathname && controller.model === state.topic && state.topic.postStream === state.stream
+                && state.native.isConnected && !hasFilter(state.stream);
+            if (!stillRequested()) return;
+
+            const cancelOnInput = event => {
+                if (!event.isTrusted) return;
+                if (event.type === 'keydown'
+                    && !['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'j', 'k'].includes(event.key)) return;
+                input.abort();
+            };
+            const findPost = () => state.native.querySelector('#post_' + floor);
+            try {
+                for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+                    window.addEventListener(type, cancelOnInput, { capture: true, passive: true, signal: input.signal });
+                }
+                // The native stream can return from refresh before the post has been rendered.
+                if (!findPost()) {
+                    await state.stream.refresh({ nearPost: number, refreshInPlace: true });
+                    if (!stillRequested()) return;
+                    floor = state.stream.closestPostNumberFor(number) || number;
+                }
+                const deadline = Date.now() + 2500;
+                while (stillRequested() && Date.now() < deadline) {
+                    const post = findPost();
+                    if (post?.getBoundingClientRect().height > 0) return nativeJump.call(receiver, floor, options);
+                    // A background tab can suspend requestAnimationFrame entirely.
+                    await new Promise(resolve => setTimeout(resolve, 100));
+                }
+            } finally {
+                input.abort();
+            }
+        }
+        onCleanup(replaceMethod(discourseUrl, 'jumpToPost', function (floor, options) {
             const state = currentTree();
-            if (!state) return nativeJump.call(this, floor, options);
-            requestJump(state, floor, options, () => nativeJump.call(this, floor, options));
-        };
+            if (!state) {
+                if (active?.jumping) ++jumpSequence;
+                return nativeJump.call(this, floor, options);
+            }
+            requestJump(state, floor, options, () => jumpInNative(state, floor, options, this));
+        }));
 
         const nativeNavigate = discourseUrl.navigatedToPost;
-        discourseUrl.navigatedToPost = function (oldPath, path, options = {}) {
+        onCleanup(replaceMethod(discourseUrl, 'navigatedToPost', function (oldPath, path, options = {}) {
             const state = currentTree();
             if (state) {
                 const address = new URL(path, location.href);
@@ -1240,43 +1496,49 @@
                 const floor = destination?.floor || Number(/^#post_(\d+)$/.exec(address.hash)?.[1]);
                 if (address.origin === location.origin && destination?.topicId === Number(state.topic.id)
                     && floor > 0 && !hasUrlFilter(address.href)) {
-                    this.replaceState(path);
+                    const request = beginJump(address.pathname);
+                    this.replaceState(path, { shouldReplace: () => jumpRequested(state, request) });
                     const anchor = options.anchor ?? address.hash.slice(1);
-                    requestJump(state, floor, { ...options, anchor }, () => nativeNavigate.call(this, oldPath, path, options));
+                    requestJump(state, floor, { ...options, anchor },
+                        () => nativeNavigate.call(this, oldPath, path, options), request);
                     return true;
                 }
             }
             return nativeNavigate.call(this, oldPath, path, options);
-        };
+        }));
 
         const nativeJumpBottom = controller.jumpBottom;
-        Object.defineProperty(controller, 'jumpBottom', { configurable: true, writable: true, value: function (...args) {
+        const restoreJumpBottom = replaceMethod(controller, 'jumpBottom', function (...args) {
             const state = currentTree();
             if (!state) return nativeJumpBottom.apply(this, args);
             return discourseUrl.routeTo(state.topic.urlForPostNumber(state.topic.highest_post_number), { keepFilter: true });
-        } });
+        });
+        onCleanup(() => {
+            restoreJumpBottom();
+            join(() => controller.notifyPropertyChange('jumpBottom'));
+        });
         join(() => controller.notifyPropertyChange('jumpBottom'));
 
         if (typeof keyboard._moveAmongNestedPosts !== 'function') {
             const findArticles = keyboard._findArticles;
-            keyboard._findArticles = function (...args) {
+            onCleanup(replaceMethod(keyboard, '_findArticles', function (...args) {
                 const state = currentTree();
                 return state ? state.host.querySelectorAll(articleSelector) : findArticles.apply(this, args);
-            };
+            }));
         }
 
-        events.on('keyboard:move-selection', null, ({ selectedArticle, articles }) => {
+        onEvent('keyboard:move-selection', ({ selectedArticle, articles }) => {
             const state = currentTree();
             if (state && selectedArticle && state.host.contains(selectedArticle) && selectedArticle === articles?.at(-1)) void append(state);
         });
 
-        events.on('post:highlight', null, (floor, options = {}) => {
+        onEvent('post:highlight', (floor, options = {}) => {
             const state = currentTree();
             const article = state && visibleNode(state, floor);
             if (article) decorateHighlights(state, article, options.highlightQuote);
         });
 
-        events.on('composer:edited-post', null, () => {
+        onEvent('composer:edited-post', () => {
             const state = currentTree();
             if (!state) return;
             scheduleRunLoop('afterRender', () => {
@@ -1291,7 +1553,7 @@
             });
         });
 
-        events.on('composer:created-post', null, ({ postId } = {}) => {
+        onEvent('composer:created-post', ({ postId } = {}) => {
             const state = currentTree();
             if (!state || !(Number(postId) > 0)) return;
             void (async () => {
@@ -1308,18 +1570,32 @@
             })().catch(error => console.warn('LINUX DO 树形新回复定位失败', error));
         });
 
-        events.on('page:topic-loaded', null, schedule);
+        onEvent('page:topic-loaded', schedule);
         router.on('routeDidChange', schedule);
+        onCleanup(() => router.off('routeDidChange', schedule));
         document.addEventListener('discourse:navigation-complete', schedule);
+        onCleanup(() => document.removeEventListener('discourse:navigation-complete', schedule));
         page.addEventListener('popstate', schedule);
+        onCleanup(() => page.removeEventListener('popstate', schedule));
+        const onOnline = () => {
+            failedTree = null;
+            schedule();
+        };
+        page.addEventListener('online', onOnline);
+        onCleanup(() => page.removeEventListener('online', onOnline));
         const outlet = document.getElementById('main-outlet') || document.body;
-        new MutationObserver(records => {
-            if (active?.host?.isConnected && active.native.isConnected) return;
+        const outletObserver = new MutationObserver(records => {
+            if (active?.host) {
+                if (!active.host.isConnected || !active.native.isConnected) schedule();
+                return;
+            }
             if (records.some(record => [...record.addedNodes, ...record.removedNodes]
                 .some(node => node instanceof Element && (node.matches('.post-stream') || node.querySelector('.post-stream'))))) {
                 schedule();
             }
-        }).observe(outlet, { childList: true, subtree: true });
+        });
+        onCleanup(() => outletObserver.disconnect());
+        outletObserver.observe(outlet, { childList: true, subtree: true });
         schedule();
     }
 

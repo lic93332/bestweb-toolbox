@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 功能优化
 // @namespace    local-userscripts
-// @version      202612.1
+// @version      202612.2
 // @description  在新标签页打开、旧帖标题颜色区分、首页列表虚拟分页。
 // @match        https://linux.do/*
 // @run-at       document-idle
@@ -18,8 +18,10 @@
 
     const homeTableSelector = '#list-area table.topic-list';
     const rowSelector = 'tr.topic-list-item';
-    const topicTitleSelector = rowSelector + ' a.title[href^="/t/"]';
-    const footerSelector = '.more-topics__container table.topic-list';
+    const topicTitleSelector = 'a.title[href]';
+    const footerSelector = ':is(.more-topics__container, #suggested-topics, #related-topics, '
+        + '[aria-labelledby~="suggested-topics-title"], [aria-labelledby~="related-topics-title"]) table.topic-list';
+    const excludedContent = 'article, .topic-post, .cooked, .topic-body';
     const day = 86_400_000;
     const maxTimerDelay = 2_147_483_647;
     const trimThreshold = 150;
@@ -38,15 +40,19 @@
     const authorIdClass = 'ld-topic-author-id';
     const newTabClass = 'ld-topic-new-tab';
     const ownedMarkup = '.' + cellClass + ', .' + replyBadgeClass + ', .' + authorIdClass;
-    const renderedCountSelector = 'td.posts .number, td.views .number';
-    const homeDataSelector = 'td.main-link, td.activity, td.posts, td.views, td.posters';
+    const columns = ['posters', 'posts', 'views', 'activity'];
     const originalPosterRole = /(?:^| - )(?:原始发帖人|原始發帖人|Original Poster)(?=$|[、，,])/i;
     const links = new WeakMap();
-    const processedRows = new WeakSet();
+    const rowStates = new Map();
+    const pendingTopics = new Set();
 
     let decoratedTable = null;
     let activeTables = new Set();
+    let mobile = false;
+    let pageUrl = '';
     let trimmingInstalled = false;
+    let retryTimer = 0;
+    let retries = 0;
     let pendingAnchor = null;
     let ageTimer = 0;
     let nextAgeCheck = Infinity;
@@ -55,8 +61,55 @@
         return location.pathname === '/' || location.pathname === '/latest';
     }
 
-    function readCreation(tooltip) {
-        const match = tooltip.match(/^创建日期[：:]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2}):(\d{2})(?=\s|$)/m);
+    // Read the already loaded list once per changed batch. List order need not match DOM order.
+    function currentTopics() {
+        const result = new Map();
+        try {
+            const container = window.requirejs?.('discourse/lib/url')?.default?.container;
+            const route = container?.lookup('service:router')?.currentRoute;
+            for (const topic of route?.attributes?.list?.topics ?? []) {
+                if (topic?.id != null) result.set(String(topic.id), topic);
+            }
+        } catch {
+            // The loader or route model may not be ready yet. Use explicit DOM metadata instead.
+        }
+        return result;
+    }
+
+    function formatCreation(stamp) {
+        if (!Number.isFinite(stamp)) return null;
+        stamp = Math.floor(stamp / 60_000) * 60_000;
+        const local = new Date(stamp);
+        const pad = value => String(value).padStart(2, '0');
+        const date = local.getFullYear() + '-' + pad(local.getMonth() + 1) + '-' + pad(local.getDate());
+        return { date, time: pad(local.getHours()) + ':' + pad(local.getMinutes()), stamp };
+    }
+
+    function readTimestamp(value) {
+        if (typeof value !== 'string') return null;
+        const parts = value.match(/^(\d{4})-(\d{2})-(\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/i);
+        if (!parts) return null;
+        // Date.parse also accepts e.g. "0" and silently normalizes February 30 into March.
+        const [year, month, date] = parts.slice(1).map(Number);
+        if (!year || month < 1 || month > 12 || date < 1
+            || date > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
+        return formatCreation(Date.parse(value));
+    }
+
+    function readCreation(row, topic) {
+        let created;
+        try {
+            created = topic?.created_at;
+        } catch { /* Fall through to explicitly labelled creation dates. */ }
+        const fromModel = readTimestamp(created);
+        if (fromModel) return fromModel;
+        // Never use activity's generic relative date: that is the last post, not the first.
+        const activity = row.querySelector(':scope > td.activity');
+        const fromDom = readTimestamp(row.dataset.createdAt) || readTimestamp(activity?.dataset.createdAt)
+            || readTimestamp(row.querySelector('time[itemprop="dateCreated"], .created-at time')?.dateTime);
+        if (fromDom) return fromDom;
+        const tooltip = activity?.title || '';
+        const match = tooltip.match(/^\s*(?:创建日期|建立日期|建立時間|創建日期)[：:]\s*(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*(\d{1,2}):(\d{2})(?::[0-5]\d)?(?=\s|$)/m);
         if (!match) return null;
 
         const [year, month, day, hour, minuteOfHour] = match.slice(1).map(Number);
@@ -65,23 +118,22 @@
             || localTime.getDate() !== day || localTime.getHours() !== hour
             || localTime.getMinutes() !== minuteOfHour) return null;
 
-        const [yyyy, mm, dd, hh, min] = match.slice(1).map(part => part.padStart(2, '0'));
-        return { date: yyyy + '-' + mm + '-' + dd, time: hh + ':' + min, stamp: localTime.getTime() };
+        return formatCreation(localTime.getTime());
     }
 
     function updateCell(cell, creation, viewCount) {
-        const dateTime = creation ? creation.date + 'T' + creation.time : null;
-        const timeText = creation ? creation.date.slice(2).replaceAll('-', '/') + ' ' + creation.time : '—';
-        const viewText = '浏览量：' + (viewCount?.textContent.trim() || '—');
-        const viewTitle = viewCount?.title || '';
+        const dateTime = creation.date + 'T' + creation.time;
+        const timeText = creation.date.slice(2).replaceAll('-', '/') + ' ' + creation.time;
+        const viewText = '浏览量：' + viewCount.textContent.trim();
+        const viewTitle = viewCount.title;
         const [currentTime, currentView] = cell.children;
         if (currentTime?.textContent === timeText && currentTime.getAttribute('datetime') === dateTime
             && currentView?.textContent === viewText
             && currentView.title === viewTitle) return;
 
-        const time = document.createElement(creation ? 'time' : 'span');
+        const time = document.createElement('time');
         time.textContent = timeText;
-        if (dateTime) time.dateTime = dateTime;
+        time.dateTime = dateTime;
 
         const views = document.createElement('span');
         views.textContent = viewText;
@@ -91,40 +143,37 @@
 
     function updateReplyBadge(titleCell, link, replyCount) {
         let badge = titleCell.querySelector('.' + replyBadgeClass);
-        if (!link || !titleCell.contains(link)) {
-            badge?.remove();
-            return;
-        }
-
         if (!badge) {
             badge = document.createElement('span');
             badge.className = replyBadgeClass;
         }
-        const text = '回复：' + (replyCount?.textContent.trim() || '—');
+        const text = '回复：' + replyCount.textContent.trim();
         if (badge.textContent !== text) badge.textContent = text;
         if (link.nextElementSibling !== badge) link.after(badge);
     }
 
-    function updateAuthor(cell) {
-        if (!cell) return;
-        const avatars = cell.querySelectorAll(':scope > a:has(img.avatar)');
-        const author = [...avatars].find(link =>
-            originalPosterRole.test(link.querySelector('img.avatar')?.title || '')
-        );
-        const previous = cell.querySelector(':scope > a.' + authorClass);
+    function updateAuthor(cell, topic) {
+        const avatars = [...cell.querySelectorAll(':scope > a:has(img.avatar)')];
+        let creator;
+        try {
+            creator = topic?.creator?.username?.trim();
+        } catch { /* Fall back to an explicit original-poster role only. */ }
+        const author = avatars.find(link => {
+            const name = link.dataset.userCard?.trim();
+            if (!name) return false;
+            if (creator) return name.toLowerCase() === creator.toLowerCase();
+            return originalPosterRole.test(link.querySelector('img.avatar')?.title || '');
+        });
+        const previous = cell.querySelector(':scope > a.' + authorClass + ', :scope > a:has(> .' + authorIdClass + ')');
         if (previous && previous !== author) {
             previous.classList.remove(authorClass);
             previous.querySelector('.' + authorIdClass)?.remove();
         }
         if (!author) return;
 
-        author.classList.add(authorClass);
-        const username = author.dataset.userCard?.trim();
+        if (!author.classList.contains(authorClass)) author.classList.add(authorClass);
+        const username = author.dataset.userCard.trim();
         let label = author.querySelector(':scope > .' + authorIdClass);
-        if (!username) {
-            label?.remove();
-            return;
-        }
         if (!label) {
             label = document.createElement('span');
             label.className = authorIdClass;
@@ -135,21 +184,65 @@
         if (label.title !== id) label.title = id;
     }
 
-    function prepareTable(table) {
-        const activityHeader = table.querySelector(':scope > thead > tr > th.activity');
-        const titleHeader = activityHeader?.parentElement.querySelector(':scope > th.default');
-        if (!titleHeader) return;
+    function nativeColumns(row, header) {
+        if (!row) return null;
+        const cells = [...row.cells].filter(cell => !cell.classList.contains(cellClass));
+        const tag = header ? 'TH' : 'TD';
+        if (cells.length !== columns.length + 1
+            || cells.some(cell => cell.tagName !== tag || cell.colSpan !== 1 || cell.rowSpan !== 1)
+            || !cells[0].classList.contains(header ? 'default' : 'main-link')
+            || !columns.every((name, index) => cells[index + 1].classList.contains(name))) return null;
+        return cells;
+    }
 
-        const headerRow = titleHeader.parentElement;
-        if (!headerRow.querySelector(':scope > .' + cellClass)) {
-            const header = document.createElement('th');
+    function layoutInputs(row, link, creation, topic) {
+        if (!creation || !link) return null;
+        const cells = nativeColumns(row, false);
+        if (!cells || !cells[0].contains(link)) return null;
+        const [titleCell, posters, posts, views] = cells;
+        // Preserve Discourse's localized/abbreviated counts and full-value tooltip.
+        const replyCount = posts.querySelector('.number');
+        const viewCount = views.querySelector('.number');
+        if (!replyCount?.textContent.trim() || !viewCount?.textContent.trim()) return null;
+        return { titleCell, title: link, posters, replyCount, viewCount, topic };
+    }
+
+    function renderLayout(table, changed) {
+        const headerRow = table.tHead?.rows.length === 1 ? table.tHead.rows[0] : null;
+        const headerCells = nativeColumns(headerRow, true);
+        // The header and body share column widths. Never mix native and compact rows.
+        if (!headerCells || !rowStates.size || [...rowStates.values()].some(state => !state.layout)
+            || table.querySelector(':scope > tbody > tr:not(.topic-list-item) > td.main-link')) {
+            if (table.hasAttribute('data-ld-home')) clearLayout(table);
+            return;
+        }
+
+        const titleHeader = headerCells[0];
+        let header = headerRow.querySelector(':scope > .' + cellClass);
+        if (!header) {
+            header = document.createElement('th');
             header.className = cellClass;
             header.scope = 'col';
             header.textContent = '创建时间';
-            titleHeader.before(header);
+        }
+        if (titleHeader.previousElementSibling !== header) titleHeader.before(header);
+        const rows = table.hasAttribute('data-ld-home') ? changed : rowStates.keys();
+        for (const row of rows) {
+            const state = rowStates.get(row);
+            if (!state) continue;
+            const { titleCell, title, posters, replyCount, viewCount, topic } = state.layout;
+            let cell = row.querySelector(':scope > .' + cellClass);
+            if (!cell) {
+                cell = document.createElement('td');
+                cell.className = cellClass;
+            }
+            if (titleCell.previousElementSibling !== cell) titleCell.before(cell);
+            updateCell(cell, state.creation, viewCount);
+            updateReplyBadge(titleCell, title, replyCount);
+            updateAuthor(posters, topic);
         }
         // Discourse rewrites the table's class list when appending topics.
-        table.dataset.ldHome = '';
+        if (!table.hasAttribute('data-ld-home')) table.dataset.ldHome = '';
     }
 
     function resetAgeCheck() {
@@ -159,6 +252,10 @@
     }
 
     function updateTopicAge(row, createdStamp) {
+        if (!Number.isFinite(createdStamp)) {
+            delete row.dataset.ldTopicAge;
+            return;
+        }
         const now = Date.now();
         const age = now - createdStamp;
         const current = ageBands.findLast(band => age >= band.days * day);
@@ -181,46 +278,43 @@
     function recheckAges() {
         resetAgeCheck();
         if (!decoratedTable?.isConnected) return;
-        for (const time of decoratedTable.querySelectorAll('td.' + cellClass + ' > time[datetime]')) {
-            const row = time.closest(rowSelector);
-            if (row) updateTopicAge(row, Date.parse(time.dateTime));
-        }
+        for (const [row, state] of rowStates) updateTopicAge(row, state.creation?.stamp);
     }
 
-    function updateRow(row) {
-        const table = row.closest('table.topic-list');
-        if (!activeTables.has(table)) return;
-        processedRows.add(row);
-
+    function rowTitle(row) {
         const link = row.querySelector(topicTitleSelector);
-        const previous = row.querySelector('a.' + newTabClass);
+        return link?.closest('tr') === row && !link.closest(excludedContent) ? link : null;
+    }
+
+    function isTopicLink(link) {
+        return link.origin === location.origin && /^\/t\/(?:[^/]+\/)?[1-9]\d*(?:\/(?:\d+|last|unread))?\/?$/.test(link.pathname)
+            && !link.hasAttribute('download');
+    }
+
+    function updateRow(row, topics) {
+        const table = row.parentElement?.parentElement;
+        if (!activeTables.has(table) || !row.matches('tbody > ' + rowSelector)) return;
+        const title = rowTitle(row);
+        const link = title && isTopicLink(title) ? title : null;
+        const previous = rowStates.get(row)?.link;
         if (previous && previous !== link) restoreLink(previous);
         if (link) openInNewTab(link);
-        if (table !== decoratedTable) return;
+        const state = { table, link };
+        rowStates.set(row, state);
+        if (table !== decoratedTable || mobile) return;
 
-        const titleCell = row.querySelector(':scope > td.main-link');
-        if (!titleCell) return;
-        const activity = row.querySelector(':scope > td.activity');
-        const creation = readCreation(activity?.title || '');
-        const replyCount = row.querySelector(':scope > td.posts .number');
-        const viewCount = row.querySelector(':scope > td.views .number');
-        let cell = row.querySelector(':scope > .' + cellClass);
-        if (!cell) {
-            cell = document.createElement('td');
-            cell.className = cellClass;
-            titleCell.before(cell);
-        }
-        updateCell(cell, creation, viewCount);
-        updateReplyBadge(titleCell, link, replyCount);
-        updateAuthor(row.querySelector(':scope > td.posters'));
-        updateTopicAge(row, creation?.stamp);
+        const topic = topics.get(row.dataset.topicId);
+        state.creation = readCreation(row, topic);
+        if (row.dataset.topicId && (!topic || !state.creation)) pendingTopics.add(row);
+        else pendingTopics.delete(row);
+        state.layout = layoutInputs(row, title, state.creation, topic);
+        updateTopicAge(row, state.creation?.stamp);
     }
 
-    function clearTable(table) {
-        delete table.dataset.ldHome;
-        for (const element of table.querySelectorAll(ownedMarkup)) element.remove();
-        for (const row of table.querySelectorAll(rowSelector + '[data-ld-topic-age]')) delete row.dataset.ldTopicAge;
-        for (const author of table.querySelectorAll('.' + authorClass)) author.classList.remove(authorClass);
+    function clearLayout(root) {
+        delete root.dataset.ldHome;
+        for (const element of root.querySelectorAll(ownedMarkup)) element.remove();
+        for (const author of root.querySelectorAll('.' + authorClass)) author.classList.remove(authorClass);
     }
 
     function openInNewTab(link) {
@@ -247,75 +341,112 @@
         links.delete(link);
     }
 
-    function syncTables(rows) {
-        const home = isHome() ? document.querySelector(homeTableSelector) : null;
-        const next = new Set(home ? [home] : location.pathname.startsWith('/t/')
-            ? document.querySelectorAll(footerSelector) : []);
-        if (decoratedTable !== home) {
-            if (decoratedTable?.isConnected) clearTable(decoratedTable);
-            resetAgeCheck();
-            decoratedTable = home;
-            if (home && !trimmingInstalled) installTrimming();
+    function forgetRow(row, state) {
+        if (state.link) restoreLink(state.link);
+        if (state.table === decoratedTable) {
+            delete row.dataset.ldTopicAge;
+            clearLayout(row);
         }
-        if (home && (!home.hasAttribute('data-ld-home')
-            || !home.querySelector(':scope > thead > tr > th.' + cellClass))) {
-            prepareTable(home);
-        }
-
-        for (const table of activeTables) {
-            if (next.has(table) || !table.isConnected) continue;
-            for (const link of table.querySelectorAll('a.' + newTabClass)) restoreLink(link);
-        }
-        for (const table of next) {
-            if (activeTables.has(table)) continue;
-            for (const row of table.querySelectorAll(tableRows)) rows.add(row);
-        }
-        activeTables = next;
+        rowStates.delete(row);
+        pendingTopics.delete(row);
     }
 
-    function rowInputChanged(record, target, row, home) {
-        if (record.type === 'characterData') return home && Boolean(target.closest(renderedCountSelector));
-        if (record.type === 'attributes') {
-            if (record.attributeName === 'data-topic-id') return target === row;
-            if (record.attributeName === 'href') return target.matches('a.title');
-            if (!home) return false;
-            if (record.attributeName === 'data-user-card') return Boolean(target.closest('td.posters'));
-            return target.matches('td.activity, td.views .number, td.posters img.avatar');
-        }
-        if ([...record.addedNodes, ...record.removedNodes].every(node =>
-            node instanceof Element && node.matches(ownedMarkup)
-        )) return false;
-        return target === row || Boolean(target.closest(home ? homeDataSelector : 'td.main-link'));
+    function syncTables() {
+        const home = isHome() ? document.querySelector(homeTableSelector) : null;
+        const next = new Set(home ? [home] : location.pathname.startsWith('/t/')
+            ? [...document.querySelectorAll(footerSelector)].filter(table => !table.closest(excludedContent)) : []);
+        const isMobile = document.documentElement.classList.contains('mobile-view');
+        if (home === decoratedTable && mobile === isMobile && next.size === activeTables.size
+            && [...next].every(table => activeTables.has(table))) return false;
+
+        // Discourse may cache detached nodes and later reuse them under another route.
+        for (const [row, state] of rowStates) forgetRow(row, state);
+        if (decoratedTable) clearLayout(decoratedTable);
+        resetAgeCheck();
+        clearTimeout(retryTimer);
+        retryTimer = 0;
+        retries = 0;
+        mobile = isMobile;
+        decoratedTable = home;
+        activeTables = next;
+        observeInputs();
+        if (home) installTrimming();
+        return true;
     }
 
     function refresh(records = []) {
         const rows = new Set();
-        syncTables(rows);
+        let full = !records.length || pageUrl !== location.href;
+        let checkTables = full;
+        let structure = false;
+        let header = false;
+        pageUrl = location.href;
         for (const record of records) {
             const target = record.target instanceof Element ? record.target : record.target.parentElement;
-            if (!target || target.closest(ownedMarkup)) continue;
-            const table = target.closest('table.topic-list');
-            if (!activeTables.has(table)) continue;
-            const row = target.closest(rowSelector);
+            if (!target) continue;
+            const table = target.closest('table');
+            if (!activeTables.has(table) || target === table) {
+                if (!checkTables && record.type === 'childList') {
+                    checkTables = [...activeTables].some(item => !item.isConnected)
+                        || [...record.addedNodes].some(node => node instanceof Element
+                            && (node.matches('table.topic-list') || node.querySelector('table.topic-list')));
+                    if (checkTables && [...activeTables].some(item => target.contains(item))) full = true;
+                } else if (record.type === 'attributes' && (target === document.documentElement
+                    || target === table || target.querySelector('table.topic-list'))) checkTables = true;
+                if (!activeTables.has(table)) continue;
+            }
+            if (target.closest(ownedMarkup)) continue;
+            const row = target.closest('tbody > tr');
             if (row) {
-                if (rowInputChanged(record, target, row, table === decoratedTable)) rows.add(row);
+                if (record.type === 'characterData' && !target.closest('td.posts, td.views')) continue;
+                if (record.type === 'attributes') {
+                    if (record.attributeName === 'class' && target === row) structure = true;
+                    if (record.attributeName === 'title' && !target.matches('td.activity, td.views .number, td.posters img.avatar')) continue;
+                    if (record.attributeName === 'href' && !target.matches('a.title')) continue;
+                }
+                rows.add(row);
                 continue;
             }
+            if (target.closest('thead') || target === table) header = true;
             if (record.type !== 'childList') continue;
+            structure = true;
             for (const node of record.addedNodes) {
                 if (!(node instanceof Element)) continue;
-                if (node.matches(rowSelector)) {
-                    if (!processedRows.has(node)) rows.add(node);
-                } else {
-                    for (const added of node.querySelectorAll(rowSelector)) {
-                        if (!processedRows.has(added)) rows.add(added);
-                    }
+                if (node.matches(rowSelector)) rows.add(node);
+                else for (const added of node.querySelectorAll(rowSelector)) rows.add(added);
+            }
+        }
+        if (checkTables && syncTables()) full = true;
+        if (full || structure) {
+            for (const [row, state] of rowStates) {
+                if (row.parentElement?.parentElement !== state.table || !row.matches('tbody > ' + rowSelector)) {
+                    forgetRow(row, state);
                 }
             }
         }
-        for (const row of rows) updateRow(row);
+        if (full) {
+            for (const table of activeTables) {
+                for (const row of table.querySelectorAll(tableRows)) rows.add(row);
+            }
+        }
+        if (full || header || structure || rows.size) updateRows(rows, true);
+        // Only synchronous writes above are our own; do not process them as new site updates.
+        observer.takeRecords();
         // Ember may flush the removal in a separate DOM update. Compensate before paint.
         if (pendingAnchor) restoreAnchor();
+    }
+
+    function updateRows(rows, checkLayout) {
+        const topics = decoratedTable && !mobile && (rows.size || pendingTopics.size) ? currentTopics() : null;
+        // A later append or count update may be the first batch with model data for earlier rows.
+        if (topics?.size) {
+            for (const row of pendingTopics) {
+                if (topics.has(row.dataset.topicId)) rows.add(row);
+            }
+        }
+        for (const row of rows) updateRow(row, topics);
+        if (decoratedTable && (checkLayout || rows.size)) renderLayout(decoratedTable, rows);
+        scheduleReadinessCheck();
     }
 
     function restoreAnchor() {
@@ -340,7 +471,7 @@
             || topics[count - 1]?.id !== lastId || startY - window.scrollY > window.innerHeight) return;
 
         const rows = table.querySelectorAll(tableRows);
-        if (rows.length <= count || !processedRows.has(rows[count])
+        if (rows.length <= count || !rowStates.has(rows[count])
             || rows[count - 1].dataset.topicId !== String(lastId)) return;
 
         const header = document.querySelector('.d-header-wrap');
@@ -367,47 +498,72 @@
         }
     }
 
-    function installTrimming() {
-        const loader = window.requirejs;
-        if (!loader?.has?.('discourse/lib/plugin-api') || !loader.has('@ember/runloop')) return;
-        const { withPluginApi } = loader('discourse/lib/plugin-api');
-        const { join } = loader('@ember/runloop');
-        withPluginApi('1.0.0', api => {
-            trimmingInstalled = api.registerBehaviorTransformer?.('discovery-topic-list-load-more', ({ next, context }) => {
-                const table = isHome() ? decoratedTable : null;
-                const model = table ? context?.model : null;
-                const topics = model?.get?.('topics');
-                const count = topics?.length ?? 0;
-                if (count < trimThreshold || document.hidden) return next();
+    function tryTrim(action) {
+        try {
+            return action();
+        } catch (error) {
+            console.warn('LINUX DO list trim skipped', error);
+        }
+    }
 
-                const list = {
-                    table, model, topics, count, lastId: topics[count - 1].id,
-                    url: location.href, startY: window.scrollY,
-                };
-                const request = next();
-                // Preserve the native request/spinner. Let the row observer decorate the append first.
-                request?.then?.(() => {
-                    if (document.hidden) return;
-                    requestAnimationFrame(() => {
-                        try {
-                            trimAfterAppend(list, join);
-                        } catch (error) {
-                            console.warn('LINUX DO list trim skipped', error);
-                        }
-                    });
-                }, () => {});
-                return request;
-            }) === true;
+    function loadMore(params, join) {
+        const list = tryTrim(() => {
+            const table = decoratedTable;
+            if (!table?.isConnected || !isHome() || document.hidden) return;
+            const model = params.context?.model;
+            const topics = model?.get?.('topics');
+            const count = topics?.length;
+            if (!Number.isInteger(count) || count < trimThreshold) return;
+            const lastId = topics[count - 1]?.id;
+            if (lastId == null) return;
+            return { table, model, topics, count, lastId, url: location.href, startY: window.scrollY };
         });
+        // Native request, return value and exceptions belong to Discourse. Never retry next().
+        const request = params.next();
+        if (list) tryTrim(() => request?.then?.(() => {
+            if (!document.hidden) requestAnimationFrame(() => tryTrim(() => trimAfterAppend(list, join)));
+        }, () => {}));
+        return request;
+    }
+
+    function installTrimming() {
+        if (trimmingInstalled || !decoratedTable) return;
+        tryTrim(() => {
+            const loader = window.requirejs;
+            if (!loader?.has?.('discourse/lib/plugin-api') || !loader.has('@ember/runloop')) return;
+            const { withPluginApi } = loader('discourse/lib/plugin-api');
+            const { join } = loader('@ember/runloop');
+            if (typeof join !== 'function') return;
+            withPluginApi('1.0.0', api => tryTrim(() => {
+                if (trimmingInstalled || typeof api.registerBehaviorTransformer !== 'function') return;
+                const result = api.registerBehaviorTransformer('discovery-topic-list-load-more',
+                    params => loadMore(params, join));
+                // Some API versions register successfully without returning a value.
+                trimmingInstalled = result !== false;
+            }));
+        });
+    }
+
+    function scheduleReadinessCheck() {
+        if (!decoratedTable || retryTimer || retries >= 7 || (trimmingInstalled && !pendingTopics.size)) return;
+        retryTimer = setTimeout(() => {
+            retryTimer = 0;
+            installTrimming();
+            // Model availability is independent of plugin registration. Retry only missing rows.
+            updateRows(new Set(), false);
+            observer.takeRecords();
+        }, 100 * 2 ** retries++);
     }
 
     function handleTopicClick(event) {
         if (!(event.target instanceof Element)) return;
         const link = event.target.closest(topicTitleSelector);
-        if (!link) return;
-
-        const inHome = isHome() && link.closest(homeTableSelector);
-        const inFooter = location.pathname.startsWith('/t/') && link.closest(footerSelector);
+        if (!link || !isTopicLink(link)) return;
+        const row = link.closest('tbody > ' + rowSelector);
+        const table = row?.parentElement?.parentElement;
+        if (!table || rowTitle(row) !== link) return;
+        const inHome = isHome() && table === document.querySelector(homeTableSelector);
+        const inFooter = location.pathname.startsWith('/t/') && table.matches(footerSelector);
         if (!inHome && !inFooter) return;
 
         openInNewTab(link);
@@ -426,10 +582,6 @@
         '    & > thead > tr > th.posters { width: 6.5rem; box-sizing: border-box; }',
         '    & > thead > tr > th:is(.activity, .posts, .views),',
         '    & > tbody > tr.topic-list-item > td:is(.activity, .posts, .views) { display: none !important; }',
-        // Reserve column one on raw rows until updateRow inserts the actual time cell.
-        '    & > tbody > tr.topic-list-item:has(> td.main-link):not(:has(> td.ld-topic-created-cell))::before {',
-        '        content: ""; display: table-cell;',
-        '    }',
         '    & > tbody > tr.topic-list-item > td.main-link { overflow-wrap: anywhere; }',
         '}',
         '[data-ld-home] .ld-topic-created-cell {',
@@ -449,7 +601,7 @@
         '}',
         '[data-ld-home] :is(th, td).posters { text-align: center; }',
         '[data-ld-home] td.posters { vertical-align: middle; }',
-        '[data-ld-home] td.posters > a:has(img.avatar):not(.ld-topic-author) { display: none !important; }',
+        '[data-ld-home] td.posters:has(> a.ld-topic-author) > a:has(img.avatar):not(.ld-topic-author) { display: none !important; }',
         '#list-area table[data-ld-home] > tbody > tr.topic-list-item > td.posters > a.ld-topic-author {',
         '    display: flex !important; float: none !important;',
         '    flex-direction: column; align-items: center; gap: 0.16em;',
@@ -460,11 +612,11 @@
         '    font-size: var(--font-down-2, 0.758em); line-height: 1.2;',
         '}',
         ...ageBands.map(({ days, light, dark }) =>
-            '[data-ld-home] > tbody > tr[data-ld-topic-age="' + days + '"] {'
+            '#list-area table.topic-list > tbody > tr[data-ld-topic-age="' + days + '"] {'
             + ' --ld-topic-age-fill: light-dark(' + light + ', ' + dark + '); }'
         ),
-        '#list-area [data-ld-home] > tbody > tr[data-ld-topic-age],',
-        '#list-area [data-ld-home] > tbody > tr[data-ld-topic-age] > td {',
+        '#list-area table.topic-list > tbody > tr[data-ld-topic-age],',
+        '#list-area table.topic-list > tbody > tr[data-ld-topic-age] > td {',
         '    background-color: var(--ld-topic-age-fill);',
         '}',
     ].join('\n');
@@ -475,10 +627,22 @@
     document.addEventListener('visibilitychange', () => {
         if (!document.hidden && nextAgeCheck <= Date.now()) recheckAges();
     });
-    const outlet = document.getElementById('main-outlet') || document.body;
-    new MutationObserver(refresh).observe(outlet, {
-        childList: true, subtree: true, characterData: true,
-        attributes: true, attributeFilter: ['title', 'href', 'data-user-card', 'data-topic-id'],
-    });
+    // Track outlet/table replacements at the stable root, but observe text and data only in live tables.
+    function observeInputs() {
+        observer.disconnect();
+        observer.observe(document.documentElement, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'id', 'aria-labelledby'],
+        });
+        for (const table of activeTables) {
+            observer.observe(table, {
+                subtree: true, characterData: true, attributes: true,
+                attributeFilter: ['title', 'href', 'download', 'data-user-card', 'data-topic-id',
+                    'data-created-at', 'datetime', 'colspan', 'rowspan'],
+            });
+        }
+    }
+
+    const observer = new MutationObserver(refresh);
+    observeInputs();
     refresh();
 })();

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LINUX DO 帖内优化
 // @namespace    http://tampermonkey.net/
-// @version      202611.1
+// @version      202612.1
 // @description  帖子标题显示优化、帖内树形评论、帖子内容紧凑结构。
 // @author       lic93332
 // @homepageURL  https://github.com/lic93332
@@ -45,6 +45,8 @@
         const { block, scope, isStrictMode } = template().parsedLayout;
         const [statements, symbols, globals] = block;
         const modifier = 4;
+        const openElement = 10;
+        const openElementWithSplat = 11;
         const flushElement = 12;
         const closeElement = 13;
         const staticAttribute = 14;
@@ -52,29 +54,55 @@
         const conditional = 41;
         const getSymbol = 30;
 
-        // Keep the actual native tree body and omit topic-wide modifiers, header, and footer.
-        const flush = statements.findIndex(statement => statement[0] === flushElement);
-        const close = statements.at(-1);
-        const body = statements.find(([op, condition, , otherwise]) =>
-            op === conditional && otherwise && condition?.[0] === getSymbol
-            && condition[1] === 0 && condition[2]?.[0] === 'isMobileFocused'
-        );
-        if (flush < 0 || close?.[0] !== closeElement || !body || typeof scope !== 'function') {
-            throw new Error('原生树形模板已变化');
-        }
-        const isTopicId = ([op, key, value]) =>
+        const isId = ([op, key]) =>
             (op === staticAttribute || op === staticComponentAttribute)
-            && (key === 1 || key === 'id') && value === 'topic';
-        const opening = statements.slice(0, flush + 1);
-        if (!opening.some(isTopicId) || !scope().NestedSortSelector) {
+            && (key === 1 || key === 'id');
+        const isTreeBody = ([op, condition, focused, normal]) =>
+            op === conditional && Array.isArray(focused?.[0]) && Array.isArray(normal?.[0])
+            && condition?.[0] === getSymbol && condition[1] === 0
+            && condition[2]?.length === 1 && condition[2][0] === 'isMobileFocused';
+        const isTopic = element => element.isTopic;
+
+        // Pair the mobile-focus branch with its #topic ancestor, not the outer page layout.
+        const elements = [];
+        let start = -1;
+        let match;
+        for (const [index, statement] of statements.entries()) {
+            const [op] = statement;
+            if (op === openElement || op === openElementWithSplat) {
+                if (start !== -1) throw new Error('原生树形元素结构已变化');
+                start = index;
+            } else if (op === flushElement) {
+                if (start === -1) throw new Error('原生树形元素结构已变化');
+                const opening = statements.slice(start, index + 1);
+                elements.push({ opening, isTopic: opening.some(attr => isId(attr) && attr[2] === 'topic') });
+                start = -1;
+            } else if (op === closeElement) {
+                if (start !== -1 || !elements.length) throw new Error('原生树形元素结构已变化');
+                elements.pop().closing = statement;
+            } else if (start === -1 && isTreeBody(statement)) {
+                const topic = elements.findIndex(isTopic);
+                if (topic === -1) continue;
+                if (match || topic !== elements.findLastIndex(isTopic)) {
+                    throw new Error('无法唯一识别原生树形正文');
+                }
+                match = { path: elements.slice(topic), body: statement };
+            }
+        }
+        if (!match || start !== -1 || elements.length || typeof scope !== 'function' || !scope().NestedSortSelector) {
             throw new Error('原生树形容器已变化');
         }
-        const root = opening.filter(statement => statement[0] !== modifier && !isTopicId(statement));
+
+        // Keep only the path to the tree body; batches must not duplicate IDs or topic-wide modifiers.
+        const opening = match.path.flatMap(({ opening }) =>
+            opening.filter(statement => statement[0] !== modifier && !isId(statement))
+        );
+        const closing = match.path.map(element => element.closing).reverse();
 
         return createTemplateFactory({
             id: null,
             moduleName: 'ld-native-tree-batch-view',
-            block: JSON.stringify([[...root, body, close], symbols, globals]),
+            block: JSON.stringify([[...opening, match.body, ...closing], symbols, globals]),
             isStrictMode,
             scope: () => ({ ...scope(), NestedSortSelector: BatchSort }),
         });
